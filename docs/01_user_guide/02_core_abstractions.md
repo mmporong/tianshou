@@ -104,18 +104,56 @@ During collection, the Collector ...
 5. manages episode boundaries and reset logic,
 6. collects statistics such as episode returns, lengths, and collection speed.
 
-### Hooks and Extensibility
-
-The Collector supports customization through hooks that can be triggered at different points in the collection process:
-- **step hooks**: called after each environment step
-- **episode done hooks**: called when episodes complete
-
-These hooks enable custom logging, curriculum learning, or other dynamic behaviors during data collection.
-
 ### Vectorized Environments
 
-The Collector seamlessly handles vectorized environments, where multiple environment instances run in parallel. 
-This significantly speeds up data collection while maintaining correct episode boundaries and statistics for each environment instance.
+Vector environments return a dictionary of columns for `info` on both `reset` and
+`step`. Suppose workers 2 and 0 finish in that order. Worker 2 reports
+`{"score": 3, "won": True}` and worker 0 reports `{}`. Then:
+
+```python
+info["env_id"]  # array([2, 0])
+info["score"]   # array([3, 0])
+info["won"]     # array([True, False])
+```
+
+Read `info["score"][i]` for the worker at `info["env_id"][i]`. Tianshou stacks the
+worker dictionaries once with `Batch.stack`. Gaps use zero for numeric columns,
+`False` for booleans and `None` for objects. These defaults are indistinguishable
+from reported values. A field absent from every worker may be omitted. Use stable
+shapes and types, and avoid keys that shadow `Batch` methods.
+
+The policy sees the initial observations and info as a `Batch`. After each step,
+both collectors store the transition, including terminal observations and info,
+before replacing finished workers' inputs with their reset data. The asynchronous
+collector matches replies to submitted actions by worker ID, even across calls.
+The online trainer checks training fields for nulls, excluding optional `info`.
+
+Both collectors require a full initial reset with one row per worker. EnvPool's
+native asynchronous mode (`batch_size < num_envs` with a positive `batch_size`)
+can return only part of the initial batch. Matching the column format does not
+make that separate reset protocol interchangeable.
+
+### Resetting a Collector
+
+- `collector.collect(...)` continues the current trajectories, including prefill.
+- `collector.collect(..., reset_before_collect=True)` resets the environments and
+  statistics but keeps replay. Like `reset_env()` and `reset(reset_buffer=False)`,
+  it raises before resetting if replay contains unfinished episodes.
+- `collector.reset()` explicitly discards replay and starts over.
+- `collector.reset_buffer(keep_statistics=True)` clears transitions but continues
+  tracking the current episode's length and return until it ends or the worker is reset.
+
+### Hooks and Extensibility
+
+Use `on_step_hook` during synchronous collection to inspect the actions and
+transitions. Store extra columns under `rollout_batch.policy` so vector replay
+retains them. `StepHookAddActionDistribution` stores categorical probabilities or
+normal locations and scales per row under `policy.action_dist`.
+
+An `on_episode_done_hook` needs a complete episode in replay. It can return one
+scalar per transition for each new field during synchronous `n_episode` collection.
+Read the results under `policy.episode`, for example `batch.policy.episode.mc_return_to_go`.
+Without an episode hook, collection statistics do not require replay to hold a full episode.
 
 ## Trainer
 

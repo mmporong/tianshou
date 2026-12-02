@@ -1,5 +1,17 @@
 # Unreleased
 
+**Breaking changes:**
+* Vector environments now return info columns on both `reset` and `step`, like EnvPool.
+  Read `info["score"][i]` instead of `info[i]["score"]`. The worker is `info["env_id"][i]`.
+  Missing values use the existing `Batch.stack` defaults.
+* `collect(reset_before_collect=True)` keeps replay. Resetting with an unfinished
+  episode in replay now raises instead of joining two episodes. Continue collecting or
+  call `collector.reset()` to discard the buffer. Online training resumes live prefill.
+* Register hooks via `on_step_hook` and `on_episode_done_hook` instead of overriding
+  hook runners. Episode hook fields live under `policy.episode` and action distribution
+  parameters under `policy.action_dist`. `CollectStats.update_at_episode_done` now
+  receives the lengths and returns of the episodes completed by a vector step.
+
 **Enhancements:**
 * `VectorEnvNormObs` now accepts `clip_max` to bound normalized observations (default `10.0`).
 

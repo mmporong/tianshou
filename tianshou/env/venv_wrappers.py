@@ -46,7 +46,7 @@ class VectorEnvWrapper(BaseVectorEnv):
         self,
         env_id: int | list[int] | np.ndarray | None = None,
         **kwargs: Any,
-    ) -> tuple[np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, dict[str, Any]]:
         return self.venv.reset(env_id, **kwargs)
 
     def step(
@@ -89,7 +89,7 @@ class VectorEnvNormObs(VectorEnvWrapper):
         self,
         env_id: int | list[int] | np.ndarray | None = None,
         **kwargs: Any,
-    ) -> tuple[np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, dict[str, Any]]:
         obs, info = self.venv.reset(env_id, **kwargs)
 
         if isinstance(obs, tuple):  # type: ignore

@@ -63,7 +63,6 @@ from tianshou.data import (
     SequenceSummaryStats,
     TimingStats,
 )
-from tianshou.data.buffer.buffer_base import MalformedBufferError
 from tianshou.data.collector import BaseCollector, CollectStatsBase
 from tianshou.utils import (
     BaseLogger,
@@ -428,18 +427,17 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
 
     def _reset_collectors(self, reset_buffer: bool = False) -> None:
         if self.params.test_collector is not None:
-            self.params.test_collector.reset(reset_buffer=reset_buffer)
+            # _collect_test_episodes starts a fresh evaluation, including its buffer.
+            self.params.test_collector.reset_stat()
 
     def reset(self, reset_collectors: bool = True, reset_collector_buffers: bool = False) -> None:
         """Initializes the training process.
 
-        :param reset_collectors: whether to reset the collectors prior to starting the training process.
-            Specifically, this will reset the environments in the collectors (starting new episodes),
-            and the statistics stored in the collector. Whether the contained buffers will be reset/cleared
-            is determined by the `reset_buffer` parameter.
-        :param reset_collector_buffers: whether, for the case where the collectors are reset, to reset/clear the
-            contained buffers as well.
-            This has no effect if `reset_collectors` is False.
+        :param reset_collectors: reset collector statistics and initialize training
+            if needed. A live training collector continues its existing trajectories.
+            Each evaluation always starts with fresh workers and an empty test buffer.
+        :param reset_collector_buffers: also discard training replay and restart its
+            environments. Ignored if ``reset_collectors`` is False.
         """
         TraceLogger.log(log, lambda: "Trainer reset")
         self._env_step = 0
@@ -758,13 +756,11 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
     ) -> InfoStats:
         """Runs the training process with the configuration given at construction.
 
-        :param reset_collectors: whether to reset the collectors prior to starting the training process.
-            Specifically, this will reset the environments in the collectors (starting new episodes),
-            and the statistics stored in the collector. Whether the contained buffers will be reset/cleared
-            is determined by the `reset_buffer` parameter.
-        :param reset_collector_buffers: whether, for the case where the collectors are reset, to reset/clear the
-            contained buffers as well.
-            This has no effect if `reset_collectors` is False.
+        :param reset_collectors: reset collector statistics and initialize training
+            if needed. A live training collector continues its existing trajectories.
+            Each evaluation always starts with fresh workers and an empty test buffer.
+        :param reset_collector_buffers: also discard training replay and restart its
+            environments. Ignored if ``reset_collectors`` is False.
         """
         self.reset(
             reset_collectors=reset_collectors,
@@ -855,7 +851,11 @@ class OnlineTrainer(
 
     def _reset_collectors(self, reset_buffer: bool = False) -> None:
         super()._reset_collectors(reset_buffer=reset_buffer)
-        self.params.training_collector.reset(reset_buffer=reset_buffer)
+        collector = self.params.training_collector
+        if reset_buffer or not collector.is_initialized:
+            collector.reset(reset_buffer=reset_buffer)
+        else:
+            collector.reset_stat()
 
     def reset(self, reset_collectors: bool = True, reset_collector_buffers: bool = False) -> None:
         super().reset(
@@ -941,7 +941,8 @@ class OnlineTrainer(
         if self.params.training_fn:
             self.params.training_fn(self._epoch, self._env_step)
 
-        collect_stats = self.params.training_collector.collect(
+        collector = self.params.training_collector
+        collect_stats = collector.collect(
             n_step=self.params.collection_step_num_env_steps,
             n_episode=self.params.collection_step_num_episodes,
         )
@@ -950,17 +951,8 @@ class OnlineTrainer(
             lambda: f"Collected {collect_stats.n_collected_steps} steps, {collect_stats.n_collected_episodes} episodes",
         )
 
-        if self.params.training_collector.buffer.hasnull():
-            from tianshou.data.collector import EpisodeRolloutHook
-            from tianshou.env import DummyVectorEnv
-
-            raise MalformedBufferError(
-                f"Encountered NaNs in buffer after {self._env_step} steps."
-                f"Such errors are usually caused by either a bug in the environment or by "
-                f"problematic implementations {EpisodeRolloutHook.__class__.__name__}. "
-                f"For debugging such issues it is recommended to run the training in a single process, "
-                f"e.g., by using {DummyVectorEnv.__class__.__name__}.",
-            )
+        if not collector.raise_on_nan_in_buffer:
+            collector.validate_training_data()
 
         if collect_stats.n_collected_episodes > 0:
             assert collect_stats.returns_stat is not None  # for mypy

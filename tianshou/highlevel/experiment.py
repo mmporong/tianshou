@@ -425,6 +425,7 @@ class Experiment(ToStringMixin):
             override_experiment_name=run_name,
             logger_run_id=logger_run_id,
             raise_error_on_dirname_collision=raise_error_on_dirname_collision,
+            reset_collectors=False,
         )
 
         persistence_dir = world.persist_directory
@@ -449,6 +450,7 @@ class Experiment(ToStringMixin):
                     world.training_collector.collect(
                         n_step=self.training_config.start_timesteps,
                         random=self.training_config.start_timesteps_random,
+                        reset_before_collect=True,
                     )
 
                 log.info("Starting training")

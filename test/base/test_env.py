@@ -145,7 +145,7 @@ def test_async_check_id(
             t = time.time()
             _, _, _, _, info = v.step([1] * len(ids), ids)
             t = time.time() - t
-            ids = Batch(info).env_id
+            ids = info["env_id"]
             print(ids, t)
             if not (
                 len(ids) == len(res)
@@ -261,6 +261,29 @@ def test_shmem_observation_is_not_overwritten(observation_kind: str) -> None:
         envs.close()
 
 
+def test_worker_info_columns(monkeypatch: pytest.MonkeyPatch) -> None:
+    empty, rich = MoveToRightEnv(2), MoveToRightEnv(2)
+    event = {"score": 4, "won": True, "name": "end"}
+    raw = {"event": event}
+    env = DummyVectorEnv([lambda: empty, lambda: rich])
+    for worker, info in [(empty, {}), (rich, raw)]:
+        monkeypatch.setattr(worker, "reset", lambda info=info: (0, info))
+        monkeypatch.setattr(worker, "step", lambda _, info=info: (1, 0, False, False, info))
+    for columns in (env.reset([1, 0])[-1], env.step(np.ones(2), [1, 0])[-1]):
+        np.testing.assert_array_equal(columns["env_id"], [1, 0])
+        np.testing.assert_array_equal(columns["event"]["score"], [4, 0])
+        np.testing.assert_array_equal(columns["event"]["won"], [True, False])
+        assert columns["event"]["name"].tolist() == ["end", None]
+    assert "env_id" not in raw
+    monkeypatch.setattr(rich, "reset", lambda: (0, None))
+    monkeypatch.setattr(rich, "step", lambda _: (1, 0, False, False, None))
+    with pytest.raises(ValueError):
+        env.reset()
+    with pytest.raises(ValueError):
+        env.step(np.ones(2))
+    env.close()
+
+
 def test_env_reset_optional_kwargs(size: int = 10000, num: int = 8) -> None:
     env_fns = [lambda i=i: MoveToRightEnv(size=i) for i in range(size, size + num)]
     test_cls = [DummyVectorEnv, SubprocVectorEnv, ShmemVectorEnv]
@@ -269,22 +292,21 @@ def test_env_reset_optional_kwargs(size: int = 10000, num: int = 8) -> None:
     for cls in test_cls:
         v = cls(env_fns, wait_num=num // 2, timeout=1e-3)
         _, info = v.reset(seed=1)
-        assert len(info) == len(env_fns)
-        assert isinstance(info[0], dict)
+        np.testing.assert_array_equal(info["env_id"], np.arange(num))
+        _, selected = v.reset([2, 0])
+        np.testing.assert_array_equal(selected["env_id"], [2, 0])
+        np.testing.assert_array_equal(selected["key"], [1, 1])
+        v.close()
 
 
 def test_venv_wrapper_gym(num_envs: int = 4) -> None:
     # Issue 697
     envs = DummyVectorEnv([lambda: gym.make("CartPole-v1") for _ in range(num_envs)])
     envs = VectorEnvNormObs(envs)
-    try:
-        obs, info = envs.reset()
-    except ValueError:
-        obs, info = envs.reset(return_info=True)
-    assert isinstance(obs, np.ndarray)
-    assert isinstance(info, np.ndarray)
-    assert isinstance(info[0], dict)
-    assert obs.shape[0] == len(info) == num_envs
+    obs, info = envs.reset()
+    assert obs.shape[0] == num_envs
+    np.testing.assert_array_equal(info["env_id"], np.arange(num_envs))
+    envs.close()
 
 
 @pytest.mark.parametrize(
@@ -314,45 +336,19 @@ def run_align_norm_obs(
     test_env: VectorEnvNormObs,
     action_list: list[np.ndarray],
 ) -> None:
-    def reset_result_to_obs(
-        reset_result: tuple[np.ndarray, dict | list[dict]],
-    ) -> np.ndarray:
-        """Extract observation from reset result (result is possibly a tuple containing info)."""
-        if isinstance(reset_result, tuple) and len(reset_result) == 2:
-            obs, _ = reset_result
-        else:
-            obs = reset_result  # type: ignore
-        return obs
+    def observations(env: BaseVectorEnv) -> list[np.ndarray]:
+        result = [env.reset()[0]]
+        for action in action_list:
+            obs, _, terminated, truncated, _ = env.step(action)
+            result.append(obs)
+            done = np.flatnonzero(terminated | truncated)
+            if done.size:
+                result.append(env.reset(done)[0])
+        return result
 
     eps = np.finfo(np.float32).eps.item()
-    raw_reset_result = raw_env.reset()
-    train_reset_result = train_env.reset()
-    initial_raw_obs = reset_result_to_obs(raw_reset_result)  # type: ignore
-    initial_train_obs = reset_result_to_obs(train_reset_result)  # type: ignore
-    raw_obs, train_obs = [initial_raw_obs], [initial_train_obs]
-    for action in action_list:
-        step_result = raw_env.step(action)
-        if len(step_result) == 5:
-            obs, rew, terminated, truncated, info = step_result
-            done = np.logical_or(terminated, truncated)
-        else:
-            obs, rew, done, info = step_result  # type: ignore
-        raw_obs.append(obs)
-        if np.any(done):
-            reset_result = raw_env.reset(np.where(done)[0])
-            obs = reset_result_to_obs(reset_result)  # type: ignore
-            raw_obs.append(obs)
-        step_result = train_env.step(action)
-        if len(step_result) == 5:
-            obs, rew, terminated, truncated, info = step_result
-            done = np.logical_or(terminated, truncated)
-        else:
-            obs, rew, done, info = step_result  # type: ignore
-        train_obs.append(obs)
-        if np.any(done):
-            reset_result = train_env.reset(np.where(done)[0])
-            obs = reset_result_to_obs(reset_result)  # type: ignore
-            train_obs.append(obs)
+    raw_obs = observations(raw_env)
+    train_obs = observations(train_env)
     ref_rms = RunningMeanStd()
     for ro, to in zip(raw_obs, train_obs, strict=True):
         ref_rms.update(ro)
@@ -362,21 +358,7 @@ def run_align_norm_obs(
     assert np.allclose(ref_rms.var, train_env.get_obs_rms().var)
     assert np.allclose(ref_rms.mean, test_env.get_obs_rms().mean)
     assert np.allclose(ref_rms.var, test_env.get_obs_rms().var)
-    reset_result = test_env.reset()
-    obs = reset_result_to_obs(reset_result)  # type: ignore
-    test_obs = [obs]
-    for action in action_list:
-        step_result = test_env.step(action)
-        if len(step_result) == 5:
-            obs, rew, terminated, truncated, info = step_result
-            done = np.logical_or(terminated, truncated)
-        else:
-            obs, rew, done, info = step_result  # type: ignore
-        test_obs.append(obs)
-        if np.any(done):
-            reset_result = test_env.reset(np.where(done)[0])
-            obs = reset_result_to_obs(reset_result)  # type: ignore
-            test_obs.append(obs)
+    test_obs = observations(test_env)
     for ro, to in zip(raw_obs, test_obs, strict=True):
         no = (ro - ref_rms.mean) / np.sqrt(ref_rms.var + eps)
         assert np.allclose(no, to)
@@ -464,13 +446,7 @@ def test_venv_wrapper_envpool_gym_reset_return_info() -> None:
     )
     obs, info = env.reset()
     assert obs.shape[0] == num_envs
-    # This is not actually unreachable b/c envpool does not return info in the right format
-    if isinstance(info, dict):  # type: ignore[unreachable]
-        for _, v in info.items():  # type: ignore[unreachable]
-            if not isinstance(v, dict):
-                assert v.shape[0] == num_envs
-    else:
-        for _info in info:
-            for _, v in _info.items():
-                if not isinstance(v, dict):
-                    assert v.shape[0] == num_envs
+    np.testing.assert_array_equal(info["env_id"], np.arange(num_envs))
+    for column in info.values():
+        if not isinstance(column, dict):
+            assert column.shape[0] == num_envs
